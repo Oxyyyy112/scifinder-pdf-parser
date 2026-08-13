@@ -45,6 +45,10 @@ class Reaction(SQLModel, table=True):
     steps: Optional[int] = Field(default=None, description="步骤数")
     reactants_text: Optional[str] = Field(default=None, description="反应物（从结构图识别，文本描述）")
     products_text: Optional[str] = Field(default=None, description="产物（从结构图识别，文本描述）")
+    reactants_en: Optional[str] = Field(default=None, description="反应物英文名，多个用 ; 分隔")
+    reactants_zh: Optional[str] = Field(default=None, description="反应物中文名，多个用 ; 分隔")
+    products_en: Optional[str] = Field(default=None, description="产物英文名，多个用 ; 分隔")
+    products_zh: Optional[str] = Field(default=None, description="产物中文名，多个用 ; 分隔")
     page: int = Field(description="所在页码")
     has_structure_image: bool = Field(default=False, description="该页是否包含结构图")
     reactant_smiles: Optional[str] = Field(default=None, description="反应物 SMILES (来自 OCSR)")
@@ -58,6 +62,7 @@ class Reaction(SQLModel, table=True):
     scheme: Optional[Scheme] = Relationship(back_populates="reactions")
     conditions: list["ReactionCondition"] = Relationship(back_populates="reaction", sa_relationship_kwargs={"cascade": "all, delete-orphan"})
     literature: Optional["Literature"] = Relationship(back_populates="reaction", sa_relationship_kwargs={"cascade": "all, delete-orphan"})
+    equation: Optional["ReactionEquation"] = Relationship(back_populates="reaction", sa_relationship_kwargs={"cascade": "all, delete-orphan"})
 
 
 class ReactionCondition(SQLModel, table=True):
@@ -92,6 +97,23 @@ class Literature(SQLModel, table=True):
     raw_text: Optional[str] = Field(default=None, description="原始文献文本")
 
     reaction: Optional[Reaction] = Relationship(back_populates="literature")
+
+
+class ReactionEquation(SQLModel, table=True):
+    """合并 reactions（SMILES）与 reaction_conditions（条件）的完整化学反应式。"""
+
+    __tablename__ = "reaction_equations"
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    reaction_id: int = Field(foreign_key="reactions.id", index=True, unique=True)
+    equation: str = Field(description="完整化学反应式文本，如 'A + B (reagents; solvent; T) >> C'")
+    equation_zh: str = Field(description="中文化学反应式，如 '苯甲醛 (哌啶; 吡啶; 回流) >> 肉桂酸'")
+    reactant_smiles: Optional[str] = Field(default=None, description="反应物 SMILES")
+    product_smiles: Optional[str] = Field(default=None, description="产物 SMILES")
+    conditions_summary: Optional[str] = Field(default=None, description="反应条件摘要（按步骤）")
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+
+    reaction: Optional["Reaction"] = Relationship(back_populates="equation")
 
 
 class ExtractionLog(SQLModel, table=True):
@@ -145,6 +167,12 @@ class ReactionPD(BaseModel):
     steps: Optional[int] = None
     reactants: list[str] = []      # 从结构图识别出的反应物名称
     products: list[str] = []       # 从结构图识别出的产物名称
+    reactant_smiles: Optional[str] = None   # 视觉识别：反应物 SMILES（箭头左侧）
+    product_smiles: Optional[str] = None    # 视觉识别：产物 SMILES（箭头右侧）
+    reactants_en: Optional[str] = None      # 反应物英文名，多个用 ; 分隔
+    reactants_zh: Optional[str] = None      # 反应物中文名，多个用 ; 分隔
+    products_en: Optional[str] = None       # 产物英文名，多个用 ; 分隔
+    products_zh: Optional[str] = None       # 产物中文名，多个用 ; 分隔
     conditions: list[ConditionPD] = []
     literature: Optional[LiteraturePD] = None
     page: int

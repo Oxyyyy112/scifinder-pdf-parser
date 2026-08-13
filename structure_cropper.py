@@ -148,7 +148,7 @@ class StructureCropper:
         - Scheme 标题内部（wkhtmltopdf 行内渲染）
         返回 (x0, y0, x1, y1) 或 None。
         """
-        x0, x1 = 35, min(310, page_rect.width - 10)
+        x0, x1 = 35, min(560, page_rect.width - 10)
         margin = 6
 
         # 策略 A: Scheme 标题上方区域
@@ -173,13 +173,10 @@ class StructureCropper:
             if b["y0"] > scheme_y + 15 and b["y0"] < next_top:
                 next_top = b["y0"]
 
-        # 如果 next_top 太近（< 50pt），可能是同一文本块的换行
-        # 用固定偏移量兜底
-        if next_top - scheme_y < 50:
-            next_top = min(scheme_y + 120, page_rect.height)
-
-        y0_b = max(0, scheme_y + 5)
-        y1_b = min(page_rect.height, next_top - 5)
+        # 结构图常向右延伸超过左栏（含反应箭头 + 产物），并延伸到下一个
+        # 文本块之后一点：裁剪区域需完整覆盖反应式，否则 OCSR 只能看到反应物
+        y0_b = max(0, scheme_y + 3)
+        y1_b = min(page_rect.height, max(next_top + 15, scheme_y + 65))
 
         # 选较大的区域（上方 vs 下方）
         area_a = (y1_a - y0_a) if (y1_a - y0_a) >= 30 else 0

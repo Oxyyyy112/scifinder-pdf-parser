@@ -22,5 +22,8 @@ _smoke_result.json
 # macOS
 .DS_Store
 
+# Codewhale 平台目录
+.codewhale/
+
 # PDF 输入（用户资料，不上传）
 document/

@@ -2,9 +2,9 @@
 
 从 SciFinder 导出的 PDF 中自动提取化学反应的**结构化数据**：
 
-- 🔬 **OCSR 结构识别** — DECIMER 深度学习模型识别化学结构图，输出 SMILES
-- 📄 **布局分析** — PyMuPDF 精确定位 Scheme 标题、结构图区域、反应条件
-- 🤖 **LLM 字段解析** — DeepSeek / Gemini / GPT-4o 提取 CAS 号、产率、文献
+- 🖼️ **整页视觉端到端** — Gemini 直接读整页图片，一次输出 Scheme/Reaction/条件/文献/SMILES
+- 📄 **布局分析** — PyMuPDF 渲染页面、检测 Scheme 边界（备用路径支持结构图裁剪）
+- 🤖 **备用文本模式** — DeepSeek Chat 文本解析 + DECIMER 裁剪识别（LLM_PROVIDER=deepseek 时启用）
 - 🗄️ **SQLite 入库** — Scheme → Reaction → Conditions → Literature 四层结构化存储
 
 > 实测 91 页 SciFinder PDF：113 个 Scheme、231 条 Reaction、157 个 SMILES 识别，**8 分钟**完成。
@@ -18,7 +18,7 @@ pip install -r requirements.txt
 
 # 2. 配置 API Key
 cp .env.example .env
-# 编辑 .env，填入 DEEPSEEK_API_KEY（或其他 provider 的 key）
+# 编辑 .env，填入 GEMINI_API_KEY
 
 # 3. 预览分批计划（不消耗 API）
 python main.py --dry-run
@@ -33,6 +33,23 @@ python main.py
 python main.py --report
 ```
 
+## 两种提取模式
+
+| 模式 | 原理 | 优缺点 |
+|------|------|--------|
+| `gemini_fullpage`（默认） | PDF 整页图片发给 Gemini，端到端输出 Scheme/Reaction/条件/文献/SMILES/中英文名 | ✅ 更准确、无需裁剪；⚠️ 更贵、更慢（约 20-60s/页） |
+| `ocsr_deepseek` | 结构图裁剪 → OCSR（DECIMER/Gemini）识别 SMILES + DeepSeek 文本解析 | ✅ 更快、更便宜；⚠️ 产物 SMILES 可能缺失、需本地 DECIMER 模型 |
+
+选择方式（任选其一）：
+- `.env` 里设 `EXTRACTION_MODE=gemini_fullpage` 或 `ocsr_deepseek`
+- CLI 临时覆盖：`python main.py --mode ocsr_deepseek`
+
+```bash
+python main.py --mode gemini_fullpage   # 整页端到端
+python main.py --mode ocsr_deepseek     # OCSR + DeepSeek
+python main.py --resume-failed --mode gemini_fullpage   # 补跑也可指定模式
+```
+
 ## 项目结构
 
 ```
@@ -43,7 +60,7 @@ chetrans/
 ├── database.py           # SQLite 初始化 + upsert CRUD
 ├── pdf_processor.py      # PDF 预处理（渲染、Scheme 检测、智能分批）
 ├── structure_cropper.py  # 结构图裁剪（文本块布局分析 → 定位裁剪区域）
-├── ocsr_engine.py        # OCSR 引擎（DECIMER 本地识别 + Gemini Vision fallback）
+├── ocsr_engine.py        # OCSR 引擎（Gemini Vision 反应式识别 + DECIMER 兜底）
 ├── llm_client.py         # LLM 客户端（DeepSeek / Gemini / GPT-4o）
 ├── extractor.py          # 提取编排器（裁剪→OCSR→LLM→校验→DB）
 ├── test_extraction.py    # 测试方案
@@ -94,9 +111,8 @@ chetrans/
 |----|------|------|
 | PDF 解析 | **PyMuPDF** | 精确文本坐标、高 DPI 渲染、矢量图形支持 |
 | 结构图定位 | **文本块布局分析** | 检测 Scheme 标题下方左栏空白区域 |
-| OCSR 识别 | **DECIMER v2** | 深度学习模型，PNG→SMILES，本地运行 |
-| OCSR 兜底 | **Gemini 2.5 Pro** | DECIMER 失败时自动 fallback（需 API Key） |
-| 文本提取 | **DeepSeek Chat** | 成本 ~$0.10/91页，中文友好，兼容 OpenAI SDK |
+| 反应数据提取 | **Gemini 2.5 Pro**（OpenAI 兼容接口） | 整页视觉端到端：Scheme/Reaction/条件/文献/SMILES 一次输出（默认） |
+| 备用文本提取 | **DeepSeek Chat** | LLM_PROVIDER=deepseek 时启用：文本模式 + OCSR 裁剪识别 |
 | 数据库 | **SQLite + SQLAlchemy** | 5 表、upsert 去重、WAL 模式 |
 
 ### 数据库 Schema
@@ -104,7 +120,7 @@ chetrans/
 | 表名 | 关键字段 |
 |------|----------|
 | `schemes` | scheme_number, reaction_count, overall_yield, page_start/end, raw_json |
-| `reactions` | cas_registry_id, yield_, steps, **reactant_smiles**, **product_smiles**, ocsr_method, ocsr_confidence, page, raw_json |
+| `reactions` | cas_registry_id, yield_, steps, **reactant_smiles**, **product_smiles**, reactants_en/zh, products_en/zh, ocsr_method, ocsr_confidence, page, raw_json |
 | `reaction_conditions` | step_number, reagents, catalysts, solvents, temperature, time |
 | `literature` | title, authors, journal, year, volume, pages |
 | `extraction_log` | batch_number, status, schemes_found, tokens_used, duration |
@@ -113,9 +129,9 @@ chetrans/
 
 | 模型 | 角色 | 费用 (91页) | 说明 |
 |------|------|-------------|------|
-| **DeepSeek Chat** | 文本字段解析 | ~$0.10 | 默认使用，纯文本模式，中文友好 |
-| **DECIMER v2** | OCSR 结构识别 | 免费 | 本地运行，需下载 285MB 模型（一次） |
-| **Gemini 2.5 Pro** | OCSR fallback | ~$0.66 | DECIMER 失败时自动启用 |
+| **Gemini 2.5 Pro** | 整页视觉端到端提取 | 按量计费 | 默认：直接输出 Scheme/Reaction/条件/文献/SMILES，无需裁剪和 OCSR |
+| **DeepSeek Chat** | 备用文本提取 | ~$0.10 | LLM_PROVIDER=deepseek 时启用 |
+| **DECIMER v2** | 备用 OCSR | 免费 | 仅 deepseek 模式下使用，本地运行 |
 | GPT-4o | 备选 | ~$0.72 | 结构化输出能力强 |
 
 ## 分页/分批策略
@@ -144,10 +160,14 @@ chetrans/
 
 | 变量 | 默认 | 说明 |
 |------|------|------|
-| `LLM_PROVIDER` | `deepseek` | `deepseek` / `gemini` / `openai` |
+| `LLM_PROVIDER` | `gemini` | `gemini`（整页视觉端到端，默认）/ `deepseek` / `openai` |
 | `DEEPSEEK_API_KEY` | (必填) | DeepSeek Platform 获取 |
 | `DEEPSEEK_MODEL` | `deepseek-chat` | 模型名 |
-| `GEMINI_API_KEY` | (可选) | 用于 OCSR fallback |
+| `GEMINI_API_KEY` | (可选) | OCSR 结构识别（`OCSR_MODE=gemini_first/gemini_only` 时必填） |
+| `GEMINI_MODEL` | `gemini-2.5-pro` | OCSR 识别模型 |
+| `GEMINI_BASE_URL` | `https://generativelanguage.googleapis.com/v1beta/openai/` | Gemini OpenAI 兼容接口（默认 Google 官方，可配置任意兼容代理） |
+| `OCSR_MODE` | `gemini_first` | `gemini_first` / `decimer_first` / `gemini_only` |
+| `GEMINI_CALL_INTERVAL` | `0.0` | Gemini 调用限速（秒/次），429 时调大 |
 | `OPENAI_API_KEY` | (可选) | 备选 LLM |
 | `PAGES_PER_BATCH` | `5` | 每批页数 |
 | `RENDER_DPI` | `200` | 页面渲染分辨率 |

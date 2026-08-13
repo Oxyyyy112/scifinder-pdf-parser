@@ -45,48 +45,130 @@ Return EXACTLY this JSON structure:
 ], "warnings": []}}"""
 
 
+GEMINI_EXTRACTION_SYSTEM_PROMPT = """You are a chemistry data extraction assistant. Analyze the given image of a SciFinder PDF page and extract ALL reaction data into structured JSON.
+
+CRITICAL RULES:
+1. For EVERY CAS Registry ID (format XX-YYY-CAS-ZZZZZZZZ) visible on the page, create one reaction entry
+2. Each reaction MUST be nested under its parent Scheme (the "Scheme N (X Reactions)" header above it)
+3. For each Scheme, read the chemical structure diagram and output the SMILES:
+   - reactant_smiles: all molecules LEFT of the reaction arrow (join multiple with '.')
+   - product_smiles: all molecules RIGHT of the reaction arrow (join multiple with '.')
+4. For each reaction, name the reactant(s) and product(s) in BOTH languages:
+   - reactants_en / products_en: English chemical names (IUPAC or common), join multiple with '; '
+   - reactants_zh / products_zh: Chinese chemical names, join multiple with '; '
+5. Extract conditions (step_number, reagents, catalysts, solvents, temperature, time) for each numbered step (1.1, 1.2, etc.)
+6. Extract literature references (title, authors, journal, year, volume, pages)
+7. Extract yield as shown (e.g. "100%", "73-100%")
+8. NEVER skip a CAS ID - each one is a separate reaction
+9. NEVER invent data that is not visible on the page - use null for missing fields
+10. Return ONLY valid JSON, no markdown, no extra text"""
+
+GEMINI_EXTRACTION_USER_PROMPT = """This is page {page} of a SciFinder PDF. Extract ALL reaction data visible on this page.
+
+For EACH reaction, extract:
+- cas_registry_id: the CAS Registry ID
+- yield: yield percentage
+- steps: number of steps
+- reactants / products: molecule names if visible
+- reactant_smiles / product_smiles: SMILES read from the structure diagram (left / right of the arrow)
+- reactants_en / reactants_zh: English / Chinese names of the reactant(s), join multiple with '; '
+- products_en / products_zh: English / Chinese names of the product(s), join multiple with '; '
+- conditions: array of step objects (step_number, reagents[], catalysts[], solvents[], temperature, time)
+- literature: object (title, authors, journal, year, volume, pages)
+
+Return EXACTLY this JSON structure:
+{{"schemes": [
+  {{"scheme_number": 1, "reaction_count": 1, "overall_yield": "100%",
+    "overall_steps": 1, "page_start": {page}, "page_end": {page},
+    "reactions": [
+      {{"cas_registry_id": "31-614-CAS-26108037", "yield": "100%", "steps": 1,
+        "reactants": [], "products": [],
+        "reactants_en": "benzaldehyde", "reactants_zh": "苯甲醛",
+        "products_en": "cinnamic acid", "products_zh": "肉桂酸",
+        "reactant_smiles": "O=Cc1ccccc1", "product_smiles": "OCC=Cc1ccccc1",
+        "conditions": [{{"step_number": "1.1", "reagents": ["LDA"], "catalysts": [],
+          "solvents": ["THF"], "temperature": "rt", "time": "2 h", "other": null}}],
+        "literature": {{"title": "...", "authors": "...", "journal": "...",
+          "year": 2004, "volume": "60(39)", "pages": "8711-8720", "doi": null}},
+        "page": {page}}}
+    ]
+  }}
+], "warnings": []}}"""
+
+
 class LLMClient:
     def __init__(self):
         self.last_tokens_used = 0
         self.last_duration = 0.0
 
 class GeminiClient(LLMClient):
-    def __init__(self, api_key, model="gemini-2.5-pro"):
+    def __init__(self, api_key, model="gemini-2.5-pro", base_url="https://generativelanguage.googleapis.com/v1beta/openai/"):
         super().__init__()
         self.api_key = api_key
         self.model = model
+        self.base_url = base_url
         self._client = None
 
     @property
     def client(self):
         if self._client is None:
-            import google.generativeai as genai
-            genai.configure(api_key=self.api_key)
-            self._client = genai
+            from openai import OpenAI
+            self._client = OpenAI(api_key=self.api_key, base_url=self.base_url)
         return self._client
 
     def extract_reactions(self, page_images, page_start, page_end, ref_data=None):
-        import google.generativeai as genai
-        start_time = time.time()
-        user_prompt = EXTRACTION_USER_PROMPT.format(page_start=page_start, page_end=page_end)
-        if ref_data:
-            for rd in ref_data:
-                user_prompt += f"\nPage {rd['page']} CAS: {', '.join(rd.get('cas_ids',[]))}"
-        contents = [user_prompt]
-        for img in page_images:
-            contents.append({"mime_type": "image/png", "data": img["base64"]})
-        model = self.client.GenerativeModel(
-            model_name=self.model, system_instruction=EXTRACTION_SYSTEM_PROMPT,
-            generation_config={"temperature": 0.1, "max_output_tokens": 8192, "response_mime_type": "application/json"},
-        )
-        response = model.generate_content(contents)
-        self.last_duration = time.time() - start_time
-        try: self.last_tokens_used = response.usage_metadata.total_token_count
-        except: pass
-        r = _parse_json_response(response.text)
-        r["_raw_response"] = response.text
-        return r
+        """整页视觉提取：逐页把整页图片发给 Gemini，合并为批次结果。
 
+        Gemini 直接输出数据库格式 JSON（含 reactant_smiles / product_smiles），
+        无需裁剪结构图、无需单独 OCSR 步骤。
+        """
+        import time as _time
+        start_time = _time.time()
+        ref_by_page = {rd["page"]: rd for rd in (ref_data or [])}
+        all_schemes = []
+        warnings = []
+        raw_parts = []
+        for img in page_images:
+            pn = img["page"]
+            r = self._extract_single_page(img, ref_by_page.get(pn))
+            all_schemes.extend(r.get("schemes", []))
+            warnings.extend(r.get("warnings", []))
+            raw_parts.append(r.get("_raw_response", ""))
+        self.last_duration = _time.time() - start_time
+        merged = {"schemes": all_schemes, "warnings": warnings}
+        merged["_raw_response"] = json.dumps(raw_parts, ensure_ascii=False)[:8000]
+        return merged
+
+    def _extract_single_page(self, img, ref_data=None):
+        user_prompt = GEMINI_EXTRACTION_USER_PROMPT.format(page=img["page"])
+        if ref_data:
+            cas_ids = ref_data.get("cas_ids", [])
+            if cas_ids:
+                user_prompt += (
+                    "\n\nFor cross-checking, these CAS Registry IDs were detected in the text layer of this page: "
+                    + ", ".join(cas_ids)
+                )
+        response = self.client.chat.completions.create(
+            model=self.model,
+            messages=[
+                {"role": "system", "content": GEMINI_EXTRACTION_SYSTEM_PROMPT},
+                {"role": "user", "content": [
+                    {"type": "text", "text": user_prompt},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64," + img["base64"]}},
+                ]},
+            ],
+            temperature=0.1,
+            max_tokens=16384,
+            timeout=600,
+        )
+        try:
+            self.last_tokens_used = response.usage.total_tokens
+        except Exception:
+            pass
+        text = response.choices[0].message.content or ""
+        r = _parse_json_response(text)
+        r["_raw_response"] = text
+        return r
 
 class OpenAIClient(LLMClient):
     def __init__(self, api_key, model="gpt-4o", base_url=None):
@@ -145,6 +227,13 @@ class OpenAIClient(LLMClient):
         return r
 
 
+def _attempt_json_fix(text):
+    """尝试修复常见 JSON 格式错误（尾随逗号、行注释），返回修复后的文本。"""
+    fixed = re.sub(r',\s*([}\]])', r'\1', text)
+    fixed = re.sub(r'//[^\n]*', '', fixed)
+    return fixed
+
+
 def _parse_json_response(raw_text):
     text = raw_text.strip()
     if text.startswith("```"):
@@ -175,7 +264,7 @@ def create_llm_client():
     kg, ko, kd = getattr(config,_GK,''), getattr(config,_OK,''), getattr(config,_DK,'')
     if config.LLM_PROVIDER == "gemini":
         if not kg: raise ValueError("GEMINI_API_KEY not set")
-        return GeminiClient(api_key=kg, model=config.GEMINI_MODEL)
+        return GeminiClient(api_key=kg, model=config.GEMINI_MODEL, base_url=config.GEMINI_BASE_URL)
     elif config.LLM_PROVIDER == "openai":
         if not ko: raise ValueError("OPENAI_API_KEY not set")
         return OpenAIClient(api_key=ko, model=config.OPENAI_MODEL)

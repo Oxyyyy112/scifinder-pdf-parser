@@ -20,7 +20,8 @@ from models import (
 )
 from database import (
     upsert_scheme, upsert_reaction, add_condition, upsert_literature,
-    save_extraction_log, get_extraction_stats, get_session
+    save_extraction_log, get_extraction_stats, get_session,
+    upsert_reaction_equation,
 )
 from pdf_processor import PDFProcessor
 from llm_client import LLMClient, create_llm_client
@@ -52,6 +53,10 @@ class Extractor:
         self.structure_cropper = StructureCropper(render_dpi=300)
         self.ocsr_engine = OCSREngine(
             gemini_api_key=getattr(config, 'GEMINI_' + chr(65) + chr(80) + chr(73) + '_' + chr(75) + chr(69) + chr(89), ''),
+            gemini_model=config.GEMINI_MODEL,
+            gemini_base_url=config.GEMINI_BASE_URL,
+            mode=config.OCSR_MODE,
+            gemini_call_interval=config.GEMINI_CALL_INTERVAL,
         )
 
         # 全局统计
@@ -62,18 +67,19 @@ class Extractor:
     # 主流程
     # ----------------------------------------------------------
 
-    def run(self, resume_batch: int = 1) -> dict:
+    def run(self, resume_batch: int = 1, only_failed: bool = False) -> dict:
         """运行完整提取流程。
 
         Args:
             resume_batch: 断点续传起始批次号（1-based）
+            only_failed: 补跑模式——只重跑 extraction_log 中最新状态为 failed 的批次
 
         Returns:
             统计信息 dict
         """
         print(f"📄 PDF: {config.PDF_PATH}")
         print(f"📄 总页数: {self.pdf_processor.total_pages}")
-        print(f"🤖 模型: {config.GEMINI_MODEL if config.LLM_PROVIDER == 'gemini' else config.OPENAI_MODEL}")
+        print(f"🤖 模型: {self._get_model_name()}")
         print(f"📦 每批页数: {self.pages_per_batch}")
         print(f"🔄 最大重试: {self.max_retries}")
         print()
@@ -87,6 +93,12 @@ class Extractor:
             batches = [b for b in batches if b["batch_id"] >= resume_batch]
             print(f"  从第 {resume_batch} 批开始（跳过了前 {resume_batch - 1} 批）")
 
+        # 补跑模式：只保留最近一次运行失败的批次
+        if only_failed:
+            failed_ids = self._get_failed_batch_ids()
+            batches = [b for b in batches if b["batch_id"] in failed_ids]
+            print(f"🔄 补跑模式：{len(batches)} 个失败批次 -> {sorted(failed_ids)}")
+
         # 逐批处理
         for i, batch in enumerate(batches):
             bid = batch["batch_id"]
@@ -94,7 +106,7 @@ class Extractor:
             page_end = batch["page_end"]
 
             print(f"\n{'='*60}")
-            print(f"📦 批次 {bid}/{len(batches) + resume_batch - 1}: 第 {page_start}-{page_end} 页")
+            print(f"📦 批次 {bid}: 第 {page_start}-{page_end} 页")
             print(f"{'='*60}")
 
             session = get_session(self.engine)
@@ -167,27 +179,31 @@ class Extractor:
             rd["full_text"] = self.pdf_processor.extract_text(rd["page"])
 
         # 2.5. OCSR 结构图识别
+        # gemini 视觉端到端模式下，SMILES 由 LLM 直接从整页图中返回，跳过裁剪
         smiles_map = {}  # scheme_number → {reactant_smiles, product_smiles, method}
-        try:
-            print(f"  🔬 OCSR 结构图识别 (页 {page_start}-{page_end})...")
-            # 对批次中每个页面裁剪结构图
-            for pn in range(page_start, page_end + 1):
-                crops = self.structure_cropper.crop_all_schemes(self.pdf_processor.doc, pn)
-                if crops:
-                    recognized = self.ocsr_engine.recognize_batch(crops)
-                    for c in recognized:
-                        sn = c["scheme_number"]
-                        smiles_map[sn] = {
-                            "reactant_smiles": c.get("reactant_smiles"),
-                            "product_smiles": c.get("product_smiles"),
-                            "smiles": c.get("smiles"),
-                            "ocsr_method": c.get("ocsr_method", "none"),
-                            "ocsr_confidence": c.get("ocsr_confidence", 0),
-                        }
-            if smiles_map:
-                print(f"    识别到 {len(smiles_map)} 个 Scheme 的结构图")
-        except Exception as e:
-            print(f"    ⚠️ OCSR 失败 (非致命): {e}")
+        if config.LLM_PROVIDER != "gemini":
+            try:
+                print(f"  🔬 OCSR 结构图识别 (页 {page_start}-{page_end})...")
+                # 对批次中每个页面裁剪结构图
+                for pn in range(page_start, page_end + 1):
+                    crops = self.structure_cropper.crop_all_schemes(self.pdf_processor.doc, pn)
+                    if crops:
+                        recognized = self.ocsr_engine.recognize_batch(crops)
+                        for c in recognized:
+                            sn = c["scheme_number"]
+                            smiles_map[sn] = {
+                                "reactant_smiles": c.get("reactant_smiles"),
+                                "product_smiles": c.get("product_smiles"),
+                                "smiles": c.get("smiles"),
+                                "ocsr_method": c.get("ocsr_method", "none"),
+                                "ocsr_confidence": c.get("ocsr_confidence", 0),
+                            }
+                if smiles_map:
+                    print(f"    识别到 {len(smiles_map)} 个 Scheme 的结构图")
+            except Exception as e:
+                print(f"    ⚠️ OCSR 失败 (非致命): {e}")
+        else:
+            print("  🔬 OCSR: 跳过（gemini 端到端视觉提取，SMILES 由 LLM 直接返回）")
 
         # 3. 调用 LLM（带重试）—— 将 SMILES 注入 ref_data
         if smiles_map:
@@ -235,18 +251,27 @@ class Extractor:
                 scheme_sn = scheme_data.get("scheme_number")
                 rx_smiles = smiles_map.get(scheme_sn, {})
 
+                # SMILES 优先取 LLM 直接返回的（gemini 端到端模式），否则用 OCSR 结果
+                llm_reactant = rx_data.get("reactant_smiles")
+                llm_product = rx_data.get("product_smiles")
+                has_llm_smiles = bool(llm_reactant or llm_product)
+
                 reaction_dict = {
                     "cas_registry_id": rx_data.get("cas_registry_id"),
                     "yield_": rx_data.get("yield"),
                     "steps": rx_data.get("steps"),
                     "reactants_text": "; ".join(rx_data.get("reactants", [])) or None,
                     "products_text": "; ".join(rx_data.get("products", [])) or None,
+                    "reactants_en": rx_data.get("reactants_en"),
+                    "reactants_zh": rx_data.get("reactants_zh"),
+                    "products_en": rx_data.get("products_en"),
+                    "products_zh": rx_data.get("products_zh"),
                     "page": rx_data.get("page", page_start),
-                    "has_structure_image": bool(rx_data.get("reactants") or rx_data.get("products") or rx_smiles),
-                    "reactant_smiles": rx_smiles.get("reactant_smiles") or rx_smiles.get("smiles"),
-                    "product_smiles": rx_smiles.get("product_smiles"),
-                    "ocsr_method": rx_smiles.get("ocsr_method"),
-                    "ocsr_confidence": rx_smiles.get("ocsr_confidence"),
+                    "has_structure_image": bool(rx_data.get("reactants") or rx_data.get("products") or rx_smiles or has_llm_smiles),
+                    "reactant_smiles": llm_reactant or rx_smiles.get("reactant_smiles") or rx_smiles.get("smiles"),
+                    "product_smiles": llm_product or rx_smiles.get("product_smiles"),
+                    "ocsr_method": rx_smiles.get("ocsr_method") or ("gemini_vision" if has_llm_smiles else None),
+                    "ocsr_confidence": rx_smiles.get("ocsr_confidence") or (0.7 if has_llm_smiles else None),
                     "notes": rx_data.get("notes"),
                     "raw_json": json.dumps(rx_data, ensure_ascii=False),
                 }
@@ -266,6 +291,9 @@ class Extractor:
                         "raw_text": json.dumps(cond_data, ensure_ascii=False),
                     }
                     add_condition(session, cond_dict, reaction.id)
+
+                # 合并 SMILES + 条件，生成/更新化学反应式
+                upsert_reaction_equation(session, reaction)
 
                 # Literature
                 lit_data = rx_data.get("literature")
@@ -300,6 +328,20 @@ class Extractor:
 
         self.total_schemes_extracted += scheme_count
         self.total_reactions_extracted += reaction_count
+
+    def _get_failed_batch_ids(self) -> set:
+        """取 extraction_log 中每个批次的最新状态，返回 failed 的批次号集合。"""
+        from sqlmodel import select
+        from models import ExtractionLog
+        session = get_session(self.engine)
+        try:
+            latest = {}
+            stmt = select(ExtractionLog).order_by(ExtractionLog.batch_number, ExtractionLog.id)
+            for log in session.exec(stmt).all():
+                latest[log.batch_number] = log.status
+            return {bn for bn, st in latest.items() if st == "failed"}
+        finally:
+            session.close()
 
     # ----------------------------------------------------------
     # LLM 调用（带重试）
@@ -336,7 +378,7 @@ class Extractor:
                 last_error = str(e)
 
             if attempt < self.max_retries:
-                wait = 2 ** (attempt - 1)  # 1s, 2s, 4s
+                wait = 30 * (2 ** (attempt - 1))  # 30s, 60s, 120s, 240s
                 print(f"    ⏳ 等待 {wait}s 后重试...")
                 time.sleep(wait)
 
@@ -348,20 +390,35 @@ class Extractor:
     # ----------------------------------------------------------
 
     def _validate_batch_result(self, result: dict, page_start: int, page_end: int) -> dict:
-        """校验 LLM 返回的结果（Pydantic 校验 + 合理性检查）。"""
+        """校验 LLM 返回的结果（Pydantic 校验 + 合理性检查），过滤无效条目。"""
         errors = []
+        valid_schemes = []
 
         for scheme_data in result.get("schemes", []):
+            # LLM 偶发漏掉 scheme_number，跳过而非让整批写入失败
+            if scheme_data.get("scheme_number") is None:
+                errors.append(
+                    f"跳过 scheme_number 为空的 Scheme (page {scheme_data.get('page_start', '?')})"
+                )
+                continue
             try:
                 SchemePD(**scheme_data)
             except Exception as e:
                 errors.append(f"Scheme {scheme_data.get('scheme_number', '?')} 校验失败: {e}")
+                continue
 
+            valid_reactions = []
             for rx_data in scheme_data.get("reactions", []):
                 try:
                     ReactionPD(**rx_data)
                 except Exception as e:
                     errors.append(f"Reaction {rx_data.get('cas_registry_id', '?')} 校验失败: {e}")
+                    continue
+                valid_reactions.append(rx_data)
+            scheme_data["reactions"] = valid_reactions
+            valid_schemes.append(scheme_data)
+
+        result["schemes"] = valid_schemes
 
         if errors:
             warnings = result.get("warnings", [])
@@ -378,4 +435,6 @@ class Extractor:
     def _get_model_name(self) -> str:
         if config.LLM_PROVIDER == "gemini":
             return config.GEMINI_MODEL
+        if config.LLM_PROVIDER == "deepseek":
+            return config.DEEPSEEK_MODEL
         return config.OPENAI_MODEL

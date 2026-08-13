@@ -1,9 +1,10 @@
 """
 OCSR 引擎 — 化学结构图 → SMILES 识别。
 
-支持两层 fallback:
-  1. DECIMER (本地) — 深度学习 OCSR，准确率最高
-  2. Gemini Vision (云端) — 作为 DECIMER 失败时的兜底方案
+支持三种策略（OCSR_MODE）:
+  gemini_first  — Gemini 识别全部结构图（区分反应物/产物），DECIMER 兜底
+  decimer_first — DECIMER (本地) 优先，失败时 Gemini Vision 兜底
+  gemini_only   — 仅用 Gemini Vision
 
 SMILES 输出可进一步用 RDKit 验证化学合理性。
 """
@@ -17,15 +18,34 @@ from typing import Optional
 class OCSREngine:
     """化学结构识别引擎。"""
 
-    def __init__(self, gemini_api_key: str = "", gemini_model: str = "gemini-2.5-pro"):
+    VALID_MODES = ("gemini_first", "decimer_first", "gemini_only")
+
+    def __init__(
+        self,
+        gemini_api_key: str = "",
+        gemini_model: str = "gemini-2.5-pro",
+        gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai/",
+        mode: str = "gemini_first",
+        gemini_call_interval: float = 0.0,
+    ):
         """
         Args:
-            gemini_api_key: Gemini API Key（用于 fallback）
-            gemini_model: Gemini 模型名
+            gemini_api_key: Gemini API Key（为空则跳过 Gemini）
+            gemini_model: Gemini 模型名（通过 OpenAI 兼容接口调用）
+            gemini_base_url: OpenAI 兼容接口地址（默认 Google 官方端点，可配置任意兼容代理）
+            mode: 识别策略
+                gemini_first  - Gemini 识别全部结构图（区分反应物/产物），DECIMER 兜底
+                decimer_first - DECIMER 优先，失败时才用 Gemini 兜底（旧行为）
+                gemini_only   - 仅用 Gemini，不调用 DECIMER
+            gemini_call_interval: Gemini 两次调用间最小间隔（秒），防限流
         """
         self.gemini_api_key = gemini_api_key
         self.gemini_model = gemini_model
+        self.gemini_base_url = gemini_base_url
+        self.mode = mode if mode in self.VALID_MODES else "gemini_first"
+        self.gemini_call_interval = max(0.0, gemini_call_interval)
         self._decimer_available = None  # 延迟检测
+        self._last_gemini_call_ts = 0.0
 
     # ----------------------------------------------------------
     # 主入口
@@ -53,20 +73,54 @@ class OCSREngine:
         """
         start = time.time()
 
-        # 1. 尝试 DECIMER
+        if self.mode == "gemini_only":
+            # 仅 Gemini，不调用 DECIMER
+            result = self._recognize_gemini(image_bytes, scheme_info)
+            result["elapsed_seconds"] = time.time() - start
+            return result
+
+        if self.mode == "gemini_first":
+            # Gemini 参与全部结构图识别（可区分反应物/产物）
+            if self.gemini_api_key:
+                result = self._recognize_gemini(image_bytes, scheme_info)
+                if result["smiles"]:
+                    result["elapsed_seconds"] = time.time() - start
+                    return result
+                gemini_error = result.get("error") or "no structures identified"
+            else:
+                gemini_error = "GEMINI_API_KEY not configured"
+
+            # Gemini 失败/未配置 -> DECIMER 兜底
+            if self._check_decimer():
+                result = self._recognize_decimer(image_bytes)
+                if gemini_error:
+                    result["warning"] = f"gemini: {gemini_error}"
+                result["elapsed_seconds"] = time.time() - start
+                return result
+
+            return {
+                "smiles": None,
+                "reactant_smiles": None,
+                "product_smiles": None,
+                "method": "failed",
+                "confidence": 0.0,
+                "error": f"Gemini failed ({gemini_error}) and DECIMER unavailable",
+                "elapsed_seconds": time.time() - start,
+            }
+
+        # decimer_first（旧行为，向后兼容）：DECIMER 优先，失败时 Gemini 兜底
         if self._check_decimer():
             result = self._recognize_decimer(image_bytes)
             if result["smiles"]:
                 result["elapsed_seconds"] = time.time() - start
                 return result
 
-        # 2. Fallback: Gemini Vision
         if self.gemini_api_key:
             result = self._recognize_gemini(image_bytes, scheme_info)
             result["elapsed_seconds"] = time.time() - start
             return result
 
-        # 3. 全部失败
+        # 全部失败
         return {
             "smiles": None,
             "reactant_smiles": None,
@@ -93,9 +147,12 @@ class OCSREngine:
                 scheme_info={"scheme_number": crop.get("scheme_number"), "page": crop.get("page")},
             )
             crop["smiles"] = r["smiles"]
+            crop["reactant_smiles"] = r.get("reactant_smiles")
+            crop["product_smiles"] = r.get("product_smiles")
             crop["ocsr_method"] = r["method"]
             crop["ocsr_confidence"] = r["confidence"]
             crop["ocsr_error"] = r.get("error")
+            crop["ocsr_warning"] = r.get("warning")
             results.append(crop)
         return results
 
@@ -163,21 +220,29 @@ class OCSREngine:
     # Gemini Vision Fallback
     # ----------------------------------------------------------
 
+    def _throttle_gemini(self):
+        """Gemini 调用限速（避免触发每分钟请求数限制）。"""
+        if self.gemini_call_interval > 0:
+            elapsed = time.time() - self._last_gemini_call_ts
+            if elapsed < self.gemini_call_interval:
+                time.sleep(self.gemini_call_interval - elapsed)
+            self._last_gemini_call_ts = time.time()
+
     def _recognize_gemini(
         self, image_bytes: bytes, scheme_info: Optional[dict] = None
     ) -> dict:
-        """用 Gemini Vision 识别结构图。"""
+        """用 Gemini Vision 识别结构图（OpenAI 兼容接口）。"""
+        self._throttle_gemini()
         try:
-            import google.generativeai as genai
             import base64
-
-            genai.configure(api_key=self.gemini_api_key)
+            import re
+            from openai import OpenAI
 
             b64 = base64.b64encode(image_bytes).decode("utf-8")
 
-            model = genai.GenerativeModel(
-                model_name=self.gemini_model,
-                generation_config={"temperature": 0.1, "max_output_tokens": 512},
+            client = OpenAI(
+                api_key=self.gemini_api_key,
+                base_url=self.gemini_base_url,
             )
 
             prompt = """Identify the chemical reaction in this structure diagram.
@@ -192,15 +257,27 @@ PRODUCT: <SMILES>
 If you cannot identify the structures, respond with:
 UNKNOWN"""
 
-            response = model.generate_content([
-                prompt,
-                {"mime_type": "image/png", "data": b64},
-            ])
+            response = client.chat.completions.create(
+                model=self.gemini_model,
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": prompt},
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": "data:image/png;base64," + b64},
+                            },
+                        ],
+                    }
+                ],
+                temperature=0.1,
+                max_tokens=512,
+            )
 
-            text = response.text.strip()
-            
-            # 解析 Gemini 响应
-            import re
+            text = (response.choices[0].message.content or "").strip()
+
+            # 解析响应
             reactant_match = re.search(r'REACTANT:\s*(\S+)', text)
             product_match = re.search(r'PRODUCT:\s*(\S+)', text)
 
@@ -208,7 +285,11 @@ UNKNOWN"""
             product = product_match.group(1) if product_match else None
 
             if reactant or product:
-                full_smiles = f"{reactant}>>{product}" if reactant and product else (reactant or product)
+                full_smiles = (
+                    f"{reactant}>>{product}"
+                    if reactant and product
+                    else (reactant or product)
+                )
                 return {
                     "smiles": full_smiles,
                     "reactant_smiles": reactant,

@@ -19,8 +19,8 @@ SciFinder 反应数据提取工具
 import argparse
 import sys
 
-from config import config
-from database import init_database, get_session, get_extraction_stats
+from config import config, apply_extraction_mode
+from database import init_database, get_session, get_extraction_stats, rebuild_all_equations
 from llm_client import create_llm_client
 from extractor import Extractor
 from pdf_processor import PDFProcessor
@@ -64,14 +64,34 @@ def cmd_dry_run():
     pdf.close()
 
 
-def cmd_extract(resume_batch: int = 1):
-    """完整提取流程。"""
+MODE_DESC = {
+    "gemini_fullpage": "📖 整页视觉端到端：Gemini 直接读整页图片输出结构化数据（更准确、更贵、更慢）",
+    "ocsr_deepseek": "🔬 OCSR 裁剪识别 + DeepSeek 文本解析（更快、更便宜，SMILES 完整度略低）",
+}
+
+
+def cmd_extract(resume_batch: int = 1, only_failed: bool = False, mode: str = None):
+    """完整提取流程。
+
+    Args:
+        mode: 提取模式 gemini_fullpage / ocsr_deepseek（None 时用 .env 的 EXTRACTION_MODE）
+    """
+    if mode:
+        try:
+            apply_extraction_mode(mode)
+        except ValueError as e:
+            print(f"❌ {e}")
+            sys.exit(1)
+
     errors = config.validate()
     if errors:
         print("❌ 配置错误:")
         for e in errors:
             print(f"   - {e}")
         sys.exit(1)
+
+    print(MODE_DESC.get(config.EXTRACTION_MODE, ""))
+    print()
 
     # 初始化
     engine = init_database(config.DATABASE_PATH)
@@ -88,8 +108,18 @@ def cmd_extract(resume_batch: int = 1):
         max_retries=config.MAX_RETRIES,
     )
 
-    stats = extractor.run(resume_batch=resume_batch)
+    stats = extractor.run(resume_batch=resume_batch, only_failed=only_failed)
     return stats
+
+
+def cmd_rebuild_equations():
+    """全量重建化学反应式（reactions + reaction_conditions → reaction_equations）。"""
+    engine = init_database(config.DATABASE_PATH)
+    session = get_session(engine)
+    n = rebuild_all_equations(session)
+    session.commit()
+    session.close()
+    print(f"✅ 化学反应式重建完成: {n} 条")
 
 
 def cmd_report():
@@ -134,7 +164,11 @@ def main():
         """,
     )
     parser.add_argument("--dry-run", action="store_true", help="预览分批策略，不调用 API")
+    parser.add_argument("--mode", choices=["gemini_fullpage", "ocsr_deepseek"], default=None,
+                        help="提取模式（覆盖 .env 的 EXTRACTION_MODE）：gemini_fullpage 整页端到端 / ocsr_deepseek OCSR+DeepSeek")
     parser.add_argument("--resume", type=int, default=1, help="从指定批次断点续传（1-based）")
+    parser.add_argument("--resume-failed", action="store_true", help="补跑模式：只重跑最近一次运行失败的批次")
+    parser.add_argument("--rebuild-equations", action="store_true", help="全量重建化学反应式表（reaction_equations）")
     parser.add_argument("--report", action="store_true", help="仅查看已提取的统计信息")
     args = parser.parse_args()
 
@@ -142,8 +176,10 @@ def main():
         cmd_report()
     elif args.dry_run:
         cmd_dry_run()
+    elif args.rebuild_equations:
+        cmd_rebuild_equations()
     else:
-        cmd_extract(resume_batch=args.resume)
+        cmd_extract(resume_batch=args.resume, only_failed=args.resume_failed, mode=args.mode)
 
 
 if __name__ == "__main__":
